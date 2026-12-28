@@ -1,0 +1,286 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Website editor</title>
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<style>
+@font-face{font-family:Inter;src:url(inter.woff2) format("woff2");font-weight:100 900}
+:root{color-scheme:light;--navy:#0c1f4a;--blue:#1240c8;--line:#cfd5e3}
+*{box-sizing:border-box;min-width:0}
+[hidden]{display:none!important}
+html,body{height:100%}
+body{margin:0;display:flex;flex-direction:column;font:16px/1.5 Inter,system-ui,sans-serif;color:#10162a;background:#fff}
+header{display:flex;flex-wrap:wrap;align-items:center;gap:8px;background:var(--navy);color:#fff;padding:8px 14px}
+header strong{margin-right:auto;font-size:17px}
+button,.file{font:600 15px Inter,system-ui,sans-serif;min-height:44px;padding:0 14px;border:1px solid var(--line);border-radius:4px;background:#fff;color:#10162a;cursor:pointer;display:inline-flex;align-items:center}
+button:disabled{opacity:.45;cursor:default}
+button.main{background:#2f6bff;border-color:#2f6bff;color:#fff}
+button.danger{color:#b3180f}
+:focus-visible,.file:focus-within{outline:3px solid #f0a020;outline-offset:2px}
+.file input{position:absolute;opacity:0;width:1px;height:1px}
+#status{padding:9px 14px;background:#e3f0fb;border-bottom:1px solid var(--line);font-size:15px}
+#status.bad{background:#fde8e6}
+#status.good{background:#e2f5e6}
+iframe{flex:1;width:100%;border:0;background:#fff}
+#tools{border-top:2px solid var(--navy);padding:10px 14px;display:flex;flex-wrap:wrap;gap:10px 26px;max-height:42vh;overflow:auto;background:#fff}
+.group{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
+.group b{margin-right:4px;font-size:15px}
+input,select{font:16px Inter,system-ui,sans-serif;min-height:44px;padding:0 10px;border:1px solid #8590ab;border-radius:4px;background:#fff;color:#10162a}
+input[type=number]{width:88px}
+input[type=checkbox]{min-height:0;width:20px;height:20px}
+#url{width:min(100%,360px)}
+dialog{border:0;border-radius:6px;padding:24px;width:min(560px,calc(100vw - 28px));max-height:90vh}
+dialog::backdrop{background:#0c1f4acc}
+dialog h2{margin:0 0 10px;font-size:22px}
+dialog ol{padding-left:20px}dialog li{margin-bottom:7px}
+dialog label{display:block;font-weight:600;margin:14px 0 4px}
+dialog label.check{display:flex;gap:10px;align-items:center;font-weight:400}
+dialog input:not([type=checkbox]){width:100%}
+.end{display:flex;justify-content:flex-end;gap:10px;margin-top:20px}
+#keymsg{color:#b3180f;font-weight:600}
+@media(max-width:600px){header strong{display:none}header{justify-content:space-between}#tools{padding:8px 10px;gap:6px}#tools .group{width:100%}#tools .group b{width:100%;margin:0}#tools button{font-size:14px;padding:0 9px}#status{font-size:14px;padding:6px 14px}}
+</style>
+</head>
+<body>
+<header>
+  <strong>Website editor</strong>
+  <button id="undo" disabled>Undo</button>
+  <label class="file">Change photo<input id="photo" type="file" accept="image/*"></label>
+  <button id="publish" class="main" disabled>Publish</button>
+</header>
+<div id="status" role="status">Loading your website…</div>
+<iframe id="page" title="Your website, ready to edit"></iframe>
+<div id="tools" aria-label="Tools for the selected item" hidden></div>
+
+<dialog id="keybox" aria-labelledby="keytitle">
+  <form method="dialog">
+    <h2 id="keytitle">Connect to GitHub</h2>
+    <p>Publishing needs an access key, so that only you can change the website. You make it once:</p>
+    <ol>
+      <li>Open <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener">GitHub’s new key page</a> and sign in.</li>
+      <li>Type any name, and choose when the key should expire.</li>
+      <li>Under Repository access, choose <b>Only select repositories</b> and pick <b>allan.asiimwe-website</b>.</li>
+      <li>Under Permissions, add <b>Contents</b> and set it to <b>Read and write</b>.</li>
+      <li>Generate the key, copy it and paste it here.</li>
+    </ol>
+    <p id="keymsg" role="alert"></p>
+    <label for="key">Access key</label>
+    <input id="key" type="password" autocomplete="off" spellcheck="false">
+    <label class="check"><input id="keep" type="checkbox"> Remember it on this device (only on your own phone or computer)</label>
+    <p>The key is sent only to GitHub. Do not share it with anyone.</p>
+    <div class="end"><button value="cancel" formnovalidate>Cancel</button><button id="keyok" value="ok" class="main">Save and publish</button></div>
+  </form>
+</dialog>
+
+<script>
+{
+const REPO='allankasiimwe-boop/allan.asiimwe-website', BRANCH='main';
+const API=`https://api.github.com/repos/${REPO}/contents/`;
+const $=id=>document.getElementById(id);
+const frame=$('page'), tools=$('tools');
+let doc, sha, photo=null, dirty=false, selected=null, busy=false, history=[];
+
+const say=(text,kind='')=>{$('status').textContent=text;$('status').className=kind};
+const toB64=text=>{let s='';for(const b of new TextEncoder().encode(text))s+=String.fromCharCode(b);return btoa(s)};
+const fromB64=b=>new TextDecoder().decode(Uint8Array.from(atob(b.replace(/\s/g,'')),c=>c.charCodeAt(0)));
+const store={get:()=>{try{return sessionStorage.key1||localStorage.siteEditorKey||''}catch{return ''}},
+  set:(k,keep)=>{try{sessionStorage.key1=k;if(keep)localStorage.siteEditorKey=k;else localStorage.removeItem('siteEditorKey')}catch{}},
+  clear:()=>{try{sessionStorage.removeItem('key1');localStorage.removeItem('siteEditorKey')}catch{}}};
+
+async function github(path,key,body){
+  const headers={Accept:'application/vnd.github+json'};
+  if(key)headers.Authorization='Bearer '+key;
+  const res=await fetch(API+path+(body?'':`?ref=${BRANCH}`),{method:body?'PUT':'GET',headers,cache:'no-store',body:body&&JSON.stringify({branch:BRANCH,...body})});
+  if(!res.ok){const e=new Error('GitHub answered '+res.status);e.status=res.status;throw e}
+  return res.json();
+}
+
+/* What can be added, moved or deleted, and what to call it */
+const ITEMS=[['.entries ul li','Bullet point'],['.entries>li','Entry'],['.results dl>div','Result'],['.cols>p','Paragraph'],['.work article','Project'],
+  ['.skills>div','Area'],['.bar','Chart row'],['.papers article','Study'],['tbody tr','Engagement'],['.dots i','Dot']];
+const EDITABLE='h1,h2,h3,p,li,dt,dd,td,th,b,span,a,small,figcaption';
+const EXTRA='data-edit';
+
+async function load(){
+  try{
+    const file=await github('index.html',store.get()).catch(e=>{if(e.status===401){store.clear();return github('index.html')}throw e});
+    sha=file.sha; show(fromB64(file.content));
+  }catch(e){
+    say(e.status===404?'The website files are not in the main branch of your GitHub repository yet. Upload them first, then reload this page.'
+      :e.status===403?'GitHub is limiting requests from your connection. Wait a few minutes, then reload.'
+      :'Could not load the website. Check your internet connection, then reload.','bad');
+  }
+}
+function show(html){
+  const d=new DOMParser().parseFromString(html,'text/html');
+  const base=d.createElement('base');base.href=new URL('.',location.href).href;base.setAttribute(EXTRA,'');d.head.prepend(base);
+  const st=d.createElement('style');st.setAttribute(EXTRA,'');
+  st.textContent='[contenteditable]{cursor:text}[contenteditable]:hover{outline:1px dashed #2f6bff;outline-offset:3px}[contenteditable]:focus{outline:2px solid #2f6bff;outline-offset:3px}.ed-on{outline:2px solid #f0a020!important;outline-offset:4px}.bar,.dots i,.eqa i{cursor:pointer}';
+  d.head.append(st);
+  frame.onload=()=>{doc=frame.contentDocument;ready();listen();$('publish').disabled=false;
+    say('Click or tap any text to change it. Nothing is public until you press Publish.')};
+  frame.srcdoc='<!DOCTYPE html>\n'+d.documentElement.outerHTML;
+}
+function ready(){
+  for(const el of doc.body.querySelectorAll(EDITABLE)){
+    if(el.closest('[contenteditable]')||el.closest('.axis')||el.matches('.skip'))continue;
+    if([...el.childNodes].some(n=>n.nodeType===3&&n.data.trim())){
+      try{el.contentEditable='plaintext-only'}catch{el.contentEditable='true'}
+    }
+  }
+}
+function remember(){history.push({html:doc.body.innerHTML,photo});if(history.length>60)history.shift();$('undo').disabled=false}
+function changed(){dirty=true;if(!busy)say('You have changes that are not published yet.')}
+function listen(){
+  let before=null;
+  doc.addEventListener('click',e=>{if(e.target.closest('a'))e.preventDefault();select(e.target)},true);
+  doc.addEventListener('focusin',()=>{before={html:doc.body.innerHTML,photo}});
+  doc.addEventListener('input',()=>{if(before){history.push(before);before=null;$('undo').disabled=false}changed()});
+  doc.addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();e.target.blur()}});
+  doc.addEventListener('paste',e=>{e.preventDefault();doc.execCommand('insertText',false,e.clipboardData.getData('text/plain').replace(/\s+/g,' '))});
+  doc.addEventListener('drop',e=>e.preventDefault());
+}
+
+/* Tools for whatever is selected */
+function select(el){
+  doc.querySelector('.ed-on')?.classList.remove('ed-on');
+  selected=el;tools.replaceChildren();
+  const link=el.closest('a[href]:not([href^="#"])');
+  if(link)linkTool(link);
+  if(el.closest('.bar'))barTool(el.closest('.bar'));
+  if(el.matches('.eqa i'))widthTool(el);
+  let first=true;
+  for(const [sel,name] of ITEMS){
+    const item=el.closest(sel);if(!item)continue;
+    if(first&&!el.isContentEditable)item.classList.add('ed-on');
+    first=false;itemTool(item,name,sel);
+  }
+  tools.hidden=!tools.children.length;
+}
+function group(title,...kids){const g=document.createElement('div');g.className='group';const b=document.createElement('b');b.textContent=title;g.append(b,...kids);tools.append(g)}
+function button(text,run,off,cls=''){const b=document.createElement('button');b.type='button';b.textContent=text;b.disabled=off;b.className=cls;b.onclick=run;return b}
+function field(type,value,label){const i=document.createElement('input');i.type=type;i.value=value;i.setAttribute('aria-label',label);return i}
+
+function itemTool(item,name,sel){
+  const near=dir=>{const n=item[dir];return n&&n.matches(sel)?n:null};
+  const prev=near('previousElementSibling'),next=near('nextElementSibling');
+  const act=fn=>()=>{remember();const keep=fn();counts();changed();if(keep){select(keep);keep.scrollIntoView({block:'nearest'})}else{selected=null;tools.hidden=true}};
+  const add=()=>{
+    const c=item.cloneNode(true);c.classList.remove('ed-on');
+    if(name==='Entry'){const lis=c.querySelectorAll('ul li');lis.forEach((l,i)=>i&&l.remove())}
+    c.querySelectorAll('.art').forEach(a=>a.remove());
+    if(name!=='Chart row')(c.matches('[contenteditable]')?[c]:c.querySelectorAll('[contenteditable]')).forEach(e=>e.textContent='New text');
+    else c.querySelector('b').textContent='New row';
+    item.after(c);return c;
+  };
+  group(name,button('Add another',act(add)),
+    button('Move up',act(()=>{prev.before(item);return item}),!prev),
+    button('Move down',act(()=>{next.after(item);return item}),!next),
+    button('Delete',act(()=>{item.remove();return null}),!prev&&!next,'danger'));
+}
+function counts(){
+  const d=doc.querySelector('.dots');if(d)d.setAttribute('aria-label',`${d.children.length} dots, one for each sentinel surveillance site`);
+  axis();
+}
+function linkTool(a){
+  const old=a.getAttribute('href'),mail=old.startsWith('mailto:'),bare=u=>u.replace(/^mailto:/,'').replace(/^https?:\/\/(www\.)?/,'').replace(/\/$/,'');
+  const input=field('text',mail?bare(old):old,mail?'Email address':'Web address');input.id='url';
+  group(mail?'Email':'Link goes to',input,button('Apply everywhere',()=>{
+    let v=input.value.trim();
+    if(mail?!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v):!/^https?:\/\/\S+\.\S+$/.test(v)){say(mail?'That email address does not look complete.':'A link must start with https://','bad');return}
+    if(mail)v='mailto:'+v;
+    remember();
+    for(const l of doc.querySelectorAll('a[href]'))if(l.getAttribute('href')===old)l.setAttribute('href',v);
+    const walk=doc.createTreeWalker(doc.body,4);while(walk.nextNode())if(walk.currentNode.data.includes(bare(old)))walk.currentNode.data=walk.currentNode.data.replaceAll(bare(old),bare(v));
+    const ld=doc.querySelector('script[type="application/ld+json"]');
+    if(ld){const j=JSON.parse(ld.textContent);if(mail)j.email=v;else if(j.sameAs)j.sameAs=j.sameAs.map(x=>x===old?v:x);ld.textContent='\n'+JSON.stringify(j).replace(/</g,'\\u003c')+'\n'}
+    changed();select(a);
+  }));
+}
+const BASE=2014,MONTHS=['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+function barTool(bar){
+  const i=bar.querySelector('i'),get=k=>Math.round(parseFloat(i.style.getPropertyValue(k))*12);
+  const make=(m,label)=>{const s=document.createElement('select');s.setAttribute('aria-label',label+' month');MONTHS.forEach((n,x)=>s.add(new Option(n,x)));s.value=((m%12)+12)%12;
+    const y=field('number',BASE+Math.floor(m/12),label+' year');y.min=BASE;return [s,y]};
+  const [sm,sy]=make(get('--s'),'Start'),[em,ey]=make(get('--e')-1,'End');
+  group('Bar runs from',sm,sy,' to ',em,ey,button('Apply',()=>{
+    const s=(sy.value-BASE)*12+ +sm.value,e=(ey.value-BASE)*12+ +em.value+1;
+    if(!(s>=0&&e>s&&e<900)){say(`The end must come after the start, and the chart begins in ${BASE}.`,'bad');return}
+    remember();i.style.setProperty('--s',+(s/12).toFixed(3));i.style.setProperty('--e',+(e/12).toFixed(3));axis();changed();
+  }));
+}
+function axis(){
+  const c=doc.querySelector('.career');if(!c)return;
+  const n=Math.max(3,...[...c.querySelectorAll('.bar i')].map(i=>Math.ceil(parseFloat(i.style.getPropertyValue('--e')))));
+  if(+c.style.getPropertyValue('--n')===n)return;
+  c.style.setProperty('--n',n);
+  const ax=c.querySelector('.axis');ax.replaceChildren();
+  for(let y=0;y<n;y+=3){const s=doc.createElement('span');s.style.setProperty('--s',y);s.textContent=BASE+y;ax.append(s)}
+  const cap=c.querySelector('figcaption');cap.textContent=cap.textContent.replace(/\d{4}(?=\D*$)/,BASE+n-1);
+}
+function widthTool(i){
+  const f=field('number',parseFloat(i.style.width),'Percent');f.min=0;f.max=100;
+  group('Bar length, %',f,button('Apply',()=>{const v=+f.value;if(!(v>=0&&v<=100)){say('Use a number from 0 to 100.','bad');return}remember();i.style.width=v+'%';changed()}));
+}
+
+$('undo').onclick=()=>{const h=history.pop();if(!h)return;doc.body.innerHTML=h.html;photo=h.photo;doc.querySelector('.ed-on')?.classList.remove('ed-on');tools.hidden=true;$('undo').disabled=!history.length;changed()};
+
+$('photo').onchange=async e=>{
+  const f=e.target.files[0];e.target.value='';if(!f||!doc)return;
+  const img=new Image(),url=URL.createObjectURL(f);img.src=url;
+  try{await img.decode()}catch{say('That file could not be read as a photo. Try a JPG or PNG.','bad');URL.revokeObjectURL(url);return}
+  /* Crop to the header's portrait shape, keeping the top, and shrink for the web */
+  const ratio=900/925;let w=img.naturalWidth,h=img.naturalHeight,x=0;
+  if(w/h>ratio){x=(w-h*ratio)/2;w=h*ratio}else h=w/ratio;
+  const c=document.createElement('canvas');c.width=900;c.height=925;const g=c.getContext('2d');g.fillStyle='#fff';g.fillRect(0,0,900,925);g.drawImage(img,x,0,w,h,0,0,900,925);URL.revokeObjectURL(url);
+  remember();photo=c.toDataURL('image/jpeg',.9);doc.querySelector('.portrait').src=photo;changed();
+};
+
+function output(){
+  const d=doc.documentElement.cloneNode(true);
+  d.querySelectorAll(`[${EXTRA}]`).forEach(e=>e.remove());
+  d.querySelectorAll('[contenteditable]').forEach(e=>e.removeAttribute('contenteditable'));
+  d.querySelectorAll('.ed-on').forEach(e=>e.classList.remove('ed-on'));
+  d.querySelectorAll('[style=""]').forEach(e=>e.removeAttribute('style'));
+  d.querySelectorAll('[class=""]').forEach(e=>e.removeAttribute('class'));
+  if(photo)d.querySelector('.portrait').setAttribute('src','portrait.jpg?v='+Date.now());
+  return '<!DOCTYPE html>\n'+d.outerHTML+'\n';
+}
+async function publish(){
+  const key=store.get();if(!key){askKey('');return}
+  busy=true;$('publish').disabled=true;frame.inert=true;tools.hidden=true;say('Publishing…');
+  try{
+    const html=output();
+    /* Stop before touching anything if the site was changed elsewhere */
+    const live=await github('index.html',key);
+    if(live.sha!==sha)throw Object.assign(new Error(),{status:409});
+    if(photo){
+      const old=await github('portrait.jpg',key).catch(e=>{if(e.status===404)return null;throw e});
+      await github('portrait.jpg',key,{message:'Update photo from the website editor',content:photo.split(',')[1],...(old&&{sha:old.sha})});
+    }
+    const res=await github('index.html',key,{message:'Update website from the website editor',content:toB64(html),sha});
+    sha=res.content.sha;
+    if(photo){photo=null;history=[];$('undo').disabled=true}
+    dirty=false;say('Published. The public website updates in a minute or two.','good');
+  }catch(e){
+    if(e.status===401){store.clear();askKey('GitHub did not accept that key. It may have expired or been copied incompletely.')}
+    else if(e.status===403||e.status===404){store.clear();askKey('That key cannot change this website. Check the repository and the Contents permission.')}
+    if([401,403,404].includes(e.status))say('Not published yet. Your changes are still here.','bad');
+    else if(e.status===409)say('Not published: the website was changed somewhere else since you opened it. Copy your new text, reload this page, and make the change again.','bad');
+    else say('Not published. Check your internet connection and press Publish again. Your changes are still here.','bad');
+  }
+  busy=false;$('publish').disabled=false;frame.inert=false;
+}
+function askKey(msg){$('keymsg').textContent=msg;$('key').value='';$('keybox').returnValue='';$('keybox').showModal()}
+$('keybox').onclose=()=>{const k=$('key').value.trim();$('key').value='';if($('keybox').returnValue==='ok'&&k){store.set(k,$('keep').checked);publish()}};
+$('key').onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();$('keyok').click()}};
+$('publish').onclick=publish;
+addEventListener('beforeunload',e=>{if(dirty)e.preventDefault()});
+load();
+}
+</script>
+</body>
+</html>
